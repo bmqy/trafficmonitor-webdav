@@ -1,0 +1,208 @@
+name: build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to create/update, for example v1.0.0. Leave empty to only build artifacts.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-version:
+    name: Prepare version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      checkout_ref: ${{ steps.version.outputs.checkout_ref }}
+      should_release: ${{ steps.version.outputs.should_release }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+      release_body: ${{ steps.version.outputs.release_body }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          MANUAL_RELEASE_TAG: ${{ inputs.release_tag }}
+          ACTOR: ${{ github.actor }}
+          GITHUB_SHA_VALUE: ${{ github.sha }}
+        run: |
+          $cmakeLists = Get-Content CMakeLists.txt -Raw
+          if ($cmakeLists -notmatch 'project\(\s*TrafficMonitorWebDavBackup\s+VERSION\s+([^\s\)]+)') {
+            throw 'Unable to resolve project version from CMakeLists.txt'
+          }
+
+          $version = $Matches[1]
+          $checkoutRef = $env:GITHUB_SHA_VALUE
+          $shouldRelease = 'false'
+          $releaseTag = ''
+          $releaseBody = ''
+
+          function Assert-ReleaseTag([string]$tag, [string]$expectedVersion) {
+            if ($tag -notmatch '^v([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)$') {
+              throw "Release tag must use vMAJOR.MINOR.PATCH format, got '$tag'"
+            }
+            if ($Matches[1] -ne $expectedVersion) {
+              throw "Release tag '$tag' does not match CMake project version '$expectedVersion'"
+            }
+          }
+
+          if ($env:EVENT_NAME -eq 'workflow_dispatch' -and -not [string]::IsNullOrWhiteSpace($env:MANUAL_RELEASE_TAG)) {
+            Assert-ReleaseTag $env:MANUAL_RELEASE_TAG $version
+            $shouldRelease = 'true'
+            $releaseTag = $env:MANUAL_RELEASE_TAG
+          }
+          elseif ($env:EVENT_NAME -eq 'push' -and $env:REF_TYPE -eq 'tag') {
+            Assert-ReleaseTag $env:REF_NAME $version
+            $shouldRelease = 'true'
+            $releaseTag = $env:REF_NAME
+          }
+          elseif ($env:EVENT_NAME -eq 'push' -and $env:REF_TYPE -eq 'branch' -and $env:ACTOR -ne 'github-actions[bot]') {
+            $message = $env:COMMIT_MESSAGE -replace "`r`n", "`n"
+            $lines = $message -split "`n"
+            $firstLine = $lines[0].Trim()
+            if ($firstLine -match '^v([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)$') {
+              $version = $Matches[1]
+              $releaseTag = "v$version"
+              $releaseBody = (($lines | Select-Object -Skip 1) -join "`n").Trim()
+
+              $remoteTag = git ls-remote --refs --tags origin $releaseTag
+              if (-not [string]::IsNullOrWhiteSpace(($remoteTag -join "`n"))) {
+                throw "Tag '$releaseTag' already exists"
+              }
+
+              $expectedVersionPattern = 'project\(\s*TrafficMonitorWebDavBackup\s+VERSION\s+' + [regex]::Escape($version) + '(?:\s|\))'
+              if ($cmakeLists -notmatch $expectedVersionPattern) {
+                $updated = $cmakeLists -replace '(project\(\s*TrafficMonitorWebDavBackup\s+VERSION\s+)([^\s\)]+)', "`${1}$version"
+                Set-Content CMakeLists.txt $updated -NoNewline -Encoding UTF8
+
+                git config user.name "github-actions[bot]"
+                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                git add CMakeLists.txt
+                git commit -m $releaseTag
+              }
+
+              $checkoutRef = (git rev-parse HEAD).Trim()
+              git tag $releaseTag
+              git push origin "HEAD:$env:REF_NAME"
+              git push origin $releaseTag
+              $shouldRelease = 'true'
+            }
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "checkout_ref=$checkoutRef" >> $env:GITHUB_OUTPUT
+          "should_release=$shouldRelease" >> $env:GITHUB_OUTPUT
+          "release_tag=$releaseTag" >> $env:GITHUB_OUTPUT
+          if (-not [string]::IsNullOrWhiteSpace($releaseBody)) {
+            "release_body<<EOF" >> $env:GITHUB_OUTPUT
+            $releaseBody >> $env:GITHUB_OUTPUT
+            "EOF" >> $env:GITHUB_OUTPUT
+          }
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: prepare-version
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Win32
+            cmake_platform: Win32
+          - platform: x64
+            cmake_platform: x64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-version.outputs.checkout_ref }}
+
+      - name: Resolve version
+        id: project_version
+        shell: pwsh
+        run: |
+          $cmakeLists = Get-Content CMakeLists.txt -Raw
+          if ($cmakeLists -notmatch 'project\(\s*TrafficMonitorWebDavBackup\s+VERSION\s+([^\s\)]+)') {
+            throw 'Unable to resolve project version from CMakeLists.txt'
+          }
+
+          $version = $Matches[1]
+          if ($version -ne '${{ needs.prepare-version.outputs.version }}') {
+            throw "Checked out CMake project version '$version' does not match prepared version '${{ needs.prepare-version.outputs.version }}'"
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Configure
+        run: cmake -S . -B build-${{ matrix.platform }} -A ${{ matrix.cmake_platform }}
+
+      - name: Build
+        run: cmake --build build-${{ matrix.platform }} --config Release
+
+      - name: Prepare package
+        shell: pwsh
+        run: |
+          $packageName = "TrafficMonitorWebDavBackup-${{ steps.project_version.outputs.version }}-${{ matrix.platform }}"
+          $packageDir = "package/$packageName"
+          New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+          Copy-Item "build-${{ matrix.platform }}/Release/TrafficMonitorWebDavBackup.dll" $packageDir
+          Copy-Item README.md $packageDir
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrafficMonitorWebDavBackup-${{ steps.project_version.outputs.version }}-${{ matrix.platform }}
+          path: package/TrafficMonitorWebDavBackup-${{ steps.project_version.outputs.version }}-${{ matrix.platform }}/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs:
+      - prepare-version
+      - build
+    if: needs.prepare-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: TrafficMonitorWebDavBackup-${{ needs.prepare-version.outputs.version }}-*
+          path: dist
+
+      - name: Pack release assets
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -Directory | ForEach-Object {
+            Compress-Archive -Path "$($_.FullName)/*" -DestinationPath "dist/$($_.Name).zip" -Force
+          }
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-version.outputs.release_tag }}
+          target_commitish: ${{ needs.prepare-version.outputs.checkout_ref }}
+          body: ${{ needs.prepare-version.outputs.release_body }}
+          files: dist/*.zip

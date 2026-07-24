@@ -1,0 +1,13 @@
+build*/
+bin/
+obj/
+package/
+*.zip
+*.dll
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.user
+*.suo
+.vs/
